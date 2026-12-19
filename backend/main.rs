@@ -80,6 +80,15 @@ const ALLOWED_APPS: &[AppMeta] = &[
         icon: "/icons/lcsign.png",
         inject_signing_assets: false,
     },
+    AppMeta {
+        id: "scarlet",
+        name: "Scarlet",
+        version: "1.0",
+        bundle_id: "com.DebianArch.ScarletPersonalXYZZZ",
+        file: "scarlet.ipa",
+        icon: "/icons/scarlet.png",
+        inject_signing_assets: false,
+    },
 ];
 
 #[derive(Clone)]
@@ -835,7 +844,7 @@ async fn api_sign(
     let Some(app) = ALLOWED_APPS.iter().find(|a| a.id == req.app_id.trim()) else {
         return json_err(
             StatusCode::BAD_REQUEST,
-            "Ứng dụng không nằm trong danh sách 5 IPA được hỗ trợ.",
+            "Ứng dụng không nằm trong danh sách IPA được hỗ trợ.",
         );
     };
     if !is_valid_id(req.cert_token.trim()) {
