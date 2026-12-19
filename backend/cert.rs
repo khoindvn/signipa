@@ -274,6 +274,128 @@ fn parse_ocsp_response_status(resp: &[u8], serial_der: &[u8]) -> OcspCheckResult
     }
 }
 
+fn extract_ascii_url(bytes: &[u8], prefixes: &[&[u8]]) -> Option<String> {
+    for needle in prefixes {
+        if let Some(pos) = bytes.windows(needle.len()).position(|w| w == *needle) {
+            let mut end = pos + needle.len();
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'/' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Ok(s) = std::str::from_utf8(&bytes[pos..end]) {
+                if s.len() > needle.len() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_ca_issuers_url(leaf_der: &[u8]) -> Option<String> {
+    extract_ascii_url(
+        leaf_der,
+        &[b"http://certs.apple.com/", b"https://certs.apple.com/"],
+    )
+}
+
+fn wwdr_cache_path(url: &str) -> std::path::PathBuf {
+    let safe_name: String = url
+        .rsplit('/')
+        .next()
+        .unwrap_or("wwdr.cer")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
+        .collect();
+    let file_name = if safe_name.is_empty() {
+        "wwdr.cer".to_string()
+    } else {
+        safe_name
+    };
+    std::env::temp_dir().join("signapps-wwdr").join(file_name)
+}
+
+fn fallback_embedded_wwdr(issuer_cn: &str) -> Vec<u8> {
+    if issuer_cn.contains("G6") {
+        APPLE_WWDR_G6_DER.to_vec()
+    } else {
+        APPLE_WWDR_G3_DER.to_vec()
+    }
+}
+
+pub async fn resolve_wwdr_der_async(
+    http: &reqwest::Client,
+    leaf_der: &[u8],
+    issuer_cn: &str,
+) -> Vec<u8> {
+    if let Some(url) = extract_ca_issuers_url(leaf_der) {
+        let lower = url.to_ascii_lowercase();
+        if lower.ends_with("/wwdrg6.der") || lower.ends_with("/wwdrg6.cer") {
+            return APPLE_WWDR_G6_DER.to_vec();
+        }
+        if lower.ends_with("/wwdrg3.der") || lower.ends_with("/wwdrg3.cer") {
+            return APPLE_WWDR_G3_DER.to_vec();
+        }
+
+        let cache_path = wwdr_cache_path(&url);
+        if let Ok(cached) = fs::read(&cache_path) {
+            if Certificate::from_der(&cached).is_ok() {
+                return cached;
+            }
+        }
+
+        if let Ok(resp) = http.get(&url).timeout(Duration::from_secs(8)).send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if Certificate::from_der(&bytes).is_ok() {
+                        if let Some(parent) = cache_path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        let _ = fs::write(&cache_path, &bytes);
+                        return bytes.to_vec();
+                    }
+                }
+            }
+        }
+    }
+
+    fallback_embedded_wwdr(issuer_cn)
+}
+
+pub fn resolve_wwdr_der_blocking(leaf_der: &[u8], issuer_cn: &str) -> Vec<u8> {
+    if let Some(url) = extract_ca_issuers_url(leaf_der) {
+        let lower = url.to_ascii_lowercase();
+        if lower.ends_with("/wwdrg6.der") || lower.ends_with("/wwdrg6.cer") {
+            return APPLE_WWDR_G6_DER.to_vec();
+        }
+        if lower.ends_with("/wwdrg3.der") || lower.ends_with("/wwdrg3.cer") {
+            return APPLE_WWDR_G3_DER.to_vec();
+        }
+
+        let cache_path = wwdr_cache_path(&url);
+        if let Ok(cached) = fs::read(&cache_path) {
+            if Certificate::from_der(&cached).is_ok() {
+                return cached;
+            }
+        }
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .build()
+            {
+                return handle.block_on(resolve_wwdr_der_async(&client, leaf_der, issuer_cn));
+            }
+        }
+    }
+
+    fallback_embedded_wwdr(issuer_cn)
+}
+
 pub async fn check_apple_ocsp(
     http: &reqwest::Client,
     leaf_der: &[u8],
@@ -287,11 +409,15 @@ pub async fn check_apple_ocsp(
     }
 
     let ocsp_url = find_apple_ocsp_url(leaf_der, issuer_cn);
-    let issuer_candidates: [&[u8]; 2] = if issuer_cn.contains("G6") || ocsp_url.contains("g6") {
-        [APPLE_WWDR_G6_DER, APPLE_WWDR_G3_DER]
+    let primary_wwdr = resolve_wwdr_der_async(http, leaf_der, issuer_cn).await;
+    let mut issuer_candidates: Vec<Vec<u8>> = vec![primary_wwdr];
+    if issuer_cn.contains("G6") || ocsp_url.contains("g6") {
+        issuer_candidates.push(APPLE_WWDR_G6_DER.to_vec());
+        issuer_candidates.push(APPLE_WWDR_G3_DER.to_vec());
     } else {
-        [APPLE_WWDR_G3_DER, APPLE_WWDR_G6_DER]
-    };
+        issuer_candidates.push(APPLE_WWDR_G3_DER.to_vec());
+        issuer_candidates.push(APPLE_WWDR_G6_DER.to_vec());
+    }
 
     let Ok(leaf) = Certificate::from_der(leaf_der) else {
         return OcspCheckResult {
@@ -307,7 +433,7 @@ pub async fn check_apple_ocsp(
     };
 
     for issuer_der in issuer_candidates {
-        let Some(req_der) = build_ocsp_request_der(leaf_der, issuer_der) else {
+        let Some(req_der) = build_ocsp_request_der(leaf_der, &issuer_der) else {
             continue;
         };
         let Ok(resp) = http

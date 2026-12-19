@@ -44,9 +44,6 @@ const CSSLOT_DER_ENTITLEMENTS: u32 = 0x0000_0007;
 const CSSLOT_ALTERNATE_CODEDIRECTORIES: u32 = 0x0000_1000;
 const CSSLOT_SIGNATURESLOT: u32 = 0x0001_0000;
 
-const APPLE_WWDR_G3_DER: &[u8] = include_bytes!("../assets/apple_wwdr_g3.der");
-const APPLE_WWDR_G6_DER: &[u8] = include_bytes!("../assets/apple_wwdr_g6.der");
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignOptions {
     pub ipa_path: String,
@@ -655,12 +652,9 @@ fn build_cms_signature_if_p12(
             }
             if cert_count == 1 {
                 let issuer_cn = extract_issuer_cn(&leaf_cert);
-                let wwdr_bytes = if issuer_cn.contains("G6") {
-                    APPLE_WWDR_G6_DER
-                } else {
-                    APPLE_WWDR_G3_DER
-                };
-                if let Ok(wwdr) = Certificate::from_der(wwdr_bytes) {
+                let leaf_der = leaf_cert.to_der().unwrap_or_default();
+                let wwdr_bytes = cert::resolve_wwdr_der_blocking(&leaf_der, &issuer_cn);
+                if let Ok(wwdr) = Certificate::from_der(&wwdr_bytes) {
                     let _ = builder.add_certificate(CertificateChoices::Certificate(wwdr));
                 }
             }
