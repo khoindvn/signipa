@@ -41,8 +41,9 @@ const CSSLOT_CODEDIRECTORY: u32 = 0x0000_0000;
 const CSSLOT_REQUIREMENTS: u32 = 0x0000_0002;
 const CSSLOT_ENTITLEMENTS: u32 = 0x0000_0005;
 const CSSLOT_DER_ENTITLEMENTS: u32 = 0x0000_0007;
-const CSSLOT_ALTERNATE_CODEDIRECTORIES: u32 = 0x0000_1000;
 const CSSLOT_SIGNATURESLOT: u32 = 0x0001_0000;
+
+const APPLE_ROOT_CA_DER: &[u8] = include_bytes!("../assets/apple_root_ca.der");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignOptions {
@@ -317,6 +318,19 @@ fn hash_bytes(data: &[u8], use_sha256: bool) -> Vec<u8> {
     }
 }
 
+fn has_get_task_allow(entitlements_xml: Option<&[u8]>) -> bool {
+    let Some(bytes) = entitlements_xml else {
+        return false;
+    };
+    let Ok(val) = Value::from_reader_xml(std::io::Cursor::new(bytes)) else {
+        return false;
+    };
+    val.as_dictionary()
+        .and_then(|d| d.get("get-task-allow"))
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_codedirectory_blob(
     bundle_id: &str,
@@ -326,6 +340,7 @@ fn build_codedirectory_blob(
     exec_seg_base: u64,
     exec_seg_limit: u64,
     is_main_binary: bool,
+    allow_unsigned: bool,
     adhoc: bool,
     info_plist_bytes: Option<&[u8]>,
     requirements_blob: Option<&[u8]>,
@@ -369,7 +384,15 @@ fn build_codedirectory_blob(
     let total_len = (hash_offset as usize) + n_code_slots * (hash_size as usize);
 
     let flags: u32 = if adhoc { 0x0000_0002 } else { 0 };
-    let exec_seg_flags: u64 = if is_main_binary { 1 } else { 0 };
+    let exec_seg_flags: u64 = if is_main_binary {
+        if allow_unsigned {
+            0x11
+        } else {
+            0x01
+        }
+    } else {
+        0
+    };
 
     let mut buf = vec![0u8; total_len];
     buf[0..4].copy_from_slice(&CSMAGIC_CODEDIRECTORY.to_be_bytes());
@@ -594,10 +617,22 @@ fn extract_issuer_cn(cert: &Certificate) -> String {
     String::new()
 }
 
+fn extract_subject_cn(cert: &Certificate) -> String {
+    for rdn in &cert.tbs_certificate.subject.0 {
+        for atv in rdn.0.iter() {
+            if atv.oid.to_string() == "2.5.4.3" {
+                if let Ok(s) = std::str::from_utf8(atv.value.value()) {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 fn build_cms_signature_if_p12(
     p12_path: &str,
     p12_password: &str,
-    cd_sha1: &[u8],
     cd_sha256: &[u8],
 ) -> Result<Vec<u8>, String> {
     if p12_path.is_empty() {
@@ -645,6 +680,9 @@ fn build_cms_signature_if_p12(
                 .add_digest_algorithm(digest_alg.clone())
                 .map_err(|e| format!("CMS add_digest_algorithm failed: {e}"))?;
             let cert_count = cert_chain.len();
+            let has_root_ca = cert_chain
+                .iter()
+                .any(|c| extract_subject_cn(c).contains("Apple Root CA"));
             for c in cert_chain {
                 builder
                     .add_certificate(CertificateChoices::Certificate(c))
@@ -658,9 +696,12 @@ fn build_cms_signature_if_p12(
                     let _ = builder.add_certificate(CertificateChoices::Certificate(wwdr));
                 }
             }
+            if !has_root_ca {
+                if let Ok(root_ca) = Certificate::from_der(APPLE_ROOT_CA_DER) {
+                    let _ = builder.add_certificate(CertificateChoices::Certificate(root_ca));
+                }
+            }
 
-            let cd_sha1_hash = Sha1::digest(cd_sha1);
-            let cd_sha1_sha256 = Sha256::digest(cd_sha1);
             let cd_sha256_hash = Sha256::digest(cd_sha256);
 
             let mut signer_builder = SignerInfoBuilder::new(
@@ -668,18 +709,15 @@ fn build_cms_signature_if_p12(
                 signer_id,
                 digest_alg.clone(),
                 &encap,
-                Some(cd_sha1_sha256.as_slice()),
+                Some(cd_sha256_hash.as_slice()),
             )
             .map_err(|e| format!("CMS SignerInfoBuilder init failed: {e}"))?;
 
-            // 1.2.840.113635.100.9.1: Apple cdhashes XML plist (both SHA-1 & truncated SHA-256)
+            // 1.2.840.113635.100.9.1: Apple cdhashes XML plist (SHA-256 CodeDirectory)
             let mut plist_dict = plist::Dictionary::new();
             plist_dict.insert(
                 "cdhashes".to_string(),
-                Value::Array(vec![
-                    Value::Data(cd_sha1_hash.to_vec()),
-                    Value::Data(cd_sha256_hash[..20].to_vec()),
-                ]),
+                Value::Array(vec![Value::Data(cd_sha256_hash[..20].to_vec())]),
             );
             let mut plist_xml = Vec::new();
             if Value::Dictionary(plist_dict).to_writer_xml(&mut plist_xml).is_ok() {
@@ -699,10 +737,10 @@ fn build_cms_signature_if_p12(
             // 1.2.840.113635.100.9.2: Apple cdhashes DER (SHA-256)
             let mut seq_body = ID_SHA_256
                 .to_der()
-                .map_err(|e| format!("CDHashes oid encode failed: {e}"))?;
+                .map_err(|e| format!("CDHashes sha256 oid encode failed: {e}"))?;
             seq_body.extend_from_slice(&der_tlv(0x04, cd_sha256_hash.as_slice()));
-            let cdhashes_der = der_tlv(0x30, &seq_body);
-            if let Ok(any_val) = der::Any::from_der(&cdhashes_der) {
+            let cdhash_sha256_der = der_tlv(0x30, &seq_body);
+            if let Ok(any_val) = der::Any::from_der(&cdhash_sha256_der) {
                 let mut set_vals = der::asn1::SetOfVec::new();
                 if set_vals.insert(any_val).is_ok() {
                     let attr = x509_cert::attr::Attribute {
@@ -859,23 +897,8 @@ fn sign_thin_macho_bytes(
         .map(|d| wrap_blob(CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, &d));
     let adhoc = p12_path.is_empty();
 
+    let allow_unsigned = has_get_task_allow(effective_ent);
     let build_all_slots = |code_slice: &[u8]| -> Result<(Vec<u8>, bool), String> {
-        let cd_sha1 = build_codedirectory_blob(
-            bundle_id,
-            team_id,
-            sig_offset as u32,
-            code_slice,
-            text_base,
-            text_limit,
-            is_main_exec,
-            adhoc,
-            info_plist_bytes,
-            req_blob.as_deref(),
-            code_resources_bytes,
-            ent_xml_blob.as_deref(),
-            ent_der_blob.as_deref(),
-            false,
-        );
         let cd_sha256 = build_codedirectory_blob(
             bundle_id,
             team_id,
@@ -884,6 +907,7 @@ fn sign_thin_macho_bytes(
             text_base,
             text_limit,
             is_main_exec,
+            allow_unsigned,
             adhoc,
             info_plist_bytes,
             req_blob.as_deref(),
@@ -892,7 +916,7 @@ fn sign_thin_macho_bytes(
             ent_der_blob.as_deref(),
             true,
         );
-        let mut slots: Vec<(u32, Vec<u8>)> = vec![(CSSLOT_CODEDIRECTORY, cd_sha1.clone())];
+        let mut slots: Vec<(u32, Vec<u8>)> = vec![(CSSLOT_CODEDIRECTORY, cd_sha256.clone())];
         if let Some(ref rb) = req_blob {
             slots.push((CSSLOT_REQUIREMENTS, rb.clone()));
         }
@@ -902,8 +926,7 @@ fn sign_thin_macho_bytes(
         if let Some(ref deb) = ent_der_blob {
             slots.push((CSSLOT_DER_ENTITLEMENTS, deb.clone()));
         }
-        slots.push((CSSLOT_ALTERNATE_CODEDIRECTORIES, cd_sha256.clone()));
-        let cms_der = build_cms_signature_if_p12(p12_path, p12_password, &cd_sha1, &cd_sha256)?;
+        let cms_der = build_cms_signature_if_p12(p12_path, p12_password, &cd_sha256)?;
         let cms_attached = !cms_der.is_empty();
         if cms_attached {
             slots.push((CSSLOT_SIGNATURESLOT, wrap_blob(CSMAGIC_BLOBWRAPPER, &cms_der)));
@@ -1221,9 +1244,13 @@ fn sign_bundle_recursive(
                 if p.is_dir() {
                     if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                         if matches!(ext, "framework" | "appex" | "app") {
+                            let stale_mp = p.join("embedded.mobileprovision");
+                            if stale_mp.exists() {
+                                let _ = fs::remove_file(&stale_mp);
+                            }
                             let nested_ent = if ext == "appex" || ext == "app" {
                                 if let Some(mp) = mp_bytes {
-                                    let _ = fs::write(p.join("embedded.mobileprovision"), mp);
+                                    let _ = fs::write(&stale_mp, mp);
                                 }
                                 entitlements_xml
                             } else {
@@ -1277,6 +1304,9 @@ fn sign_bundle_recursive(
     );
 
     let code_sig_dir = bundle_dir.join("_CodeSignature");
+    if code_sig_dir.exists() {
+        let _ = fs::remove_dir_all(&code_sig_dir);
+    }
     fs::create_dir_all(&code_sig_dir)
         .map_err(|e| format!("Failed creating _CodeSignature: {e}"))?;
     let (cr_xml, cr_count) = build_code_resources(bundle_dir, &executable_name)?;
