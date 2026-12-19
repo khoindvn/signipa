@@ -1,0 +1,60 @@
+/* SignApps Apple iOS 18 Light Design Tokens */
+
+:root {
+  --color-paper: #f2f2f7;
+  --color-surface: #ffffff;
+  --color-field: #f2f2f7;
+  --color-field-hover: #e5e5ea;
+  --color-ink: #1c1c1e;
+  --color-ink-2: #48484a;
+  --color-muted: #8e8e93;
+  --color-rule: rgba(60, 60, 67, 0.12);
+  --color-rule-strong: rgba(60, 60, 67, 0.22);
+
+  --color-accent: #007aff;
+  --color-accent-hi: #0066d6;
+  --color-accent-ink: #ffffff;
+  --color-accent-tint: rgba(0, 122, 255, 0.1);
+
+  --color-success: #248a3d;
+  --color-success-tint: rgba(52, 199, 89, 0.14);
+  --color-warning: #b25000;
+  --color-warning-tint: rgba(255, 149, 0, 0.14);
+  --color-danger: #d70015;
+  --color-danger-tint: rgba(255, 59, 48, 0.12);
+
+  --color-disabled-bg: #e5e5ea;
+  --color-disabled-ink: #8e8e93;
+  --color-backdrop: rgba(0, 0, 0, 0.42);
+  --color-topbar-bg: rgba(242, 242, 247, 0.85);
+
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 6px 20px rgba(0, 0, 0, 0.03);
+  --shadow-modal: 0 20px 60px rgba(0, 0, 0, 0.18);
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Plus Jakarta Sans", system-ui, sans-serif;
+
+  --text-xs: 0.78rem;
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.15rem;
+  --text-xl: 1.35rem;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --container-max: 540px;
+  --radius-card: 16px;
+  --radius-control: 12px;
+  --radius-icon: 12px;
+  --radius-pill: 999px;
+  --rule-hair: 1px;
+
+  --dur-short: 150ms;
+  --dur-med: 240ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
