@@ -119,11 +119,81 @@ fn extract_rdn_attr(name: &x509_cert::name::Name, target_oid: &str) -> String {
     String::new()
 }
 
+pub fn load_p12_keystore(path: &Path, password: &str) -> Result<p12_keystore::KeyStore, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("Không đọc được tệp .p12: {e}"))?;
+    if let Ok(ks) = p12_keystore::KeyStore::from_pkcs12(&bytes, password) {
+        return Ok(ks);
+    }
+
+    // Fallback for modern OpenSSL 3 / SHA-256 MAC / PBES2 or legacy RC2-40 PKCS#12 files
+    let tmp_dir = std::env::temp_dir().join(format!("signapps_p12_{}", uuid::Uuid::new_v4()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let pem_path = tmp_dir.join("bundle.pem");
+    let legacy_p12_path = tmp_dir.join("legacy.p12");
+
+    let run_extract = |use_legacy: bool| -> bool {
+        let mut cmd = std::process::Command::new("openssl");
+        cmd.arg("pkcs12")
+            .arg("-in")
+            .arg(path)
+            .arg("-passin")
+            .arg("env:SIGNAPPS_P12_PW")
+            .arg("-nodes")
+            .arg("-out")
+            .arg(&pem_path)
+            .env("SIGNAPPS_P12_PW", password);
+        if use_legacy {
+            cmd.arg("-legacy");
+        }
+        cmd.output().map(|o| o.status.success()).unwrap_or(false)
+    };
+
+    let extracted = run_extract(false) || run_extract(true);
+    let res = if extracted {
+        let exported = std::process::Command::new("openssl")
+            .args([
+                "pkcs12",
+                "-export",
+                "-in",
+            ])
+            .arg(&pem_path)
+            .args([
+                "-passout",
+                "env:SIGNAPPS_P12_PW",
+                "-keypbe",
+                "PBE-SHA1-3DES",
+                "-certpbe",
+                "PBE-SHA1-3DES",
+                "-macalg",
+                "sha1",
+                "-out",
+            ])
+            .arg(&legacy_p12_path)
+            .env("SIGNAPPS_P12_PW", password)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if exported {
+            match fs::read(&legacy_p12_path) {
+                Ok(legacy_bytes) => p12_keystore::KeyStore::from_pkcs12(&legacy_bytes, password)
+                    .map_err(|_| "Sai mật khẩu hoặc tệp .p12 không hợp lệ.".to_string()),
+                Err(_) => Err("Sai mật khẩu hoặc tệp .p12 không hợp lệ.".to_string()),
+            }
+        } else {
+            Err("Sai mật khẩu hoặc tệp .p12 không hợp lệ.".to_string())
+        }
+    } else {
+        Err("Sai mật khẩu hoặc tệp .p12 không hợp lệ.".to_string())
+    };
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
+}
+
 pub fn parse_p12_file(path: &Path, password: &str) -> Result<P12Info, String> {
-    let bytes = fs::read(path)
-        .map_err(|e| format!("Không đọc được tệp .p12: {e}"))?;
-    let keystore = p12_keystore::KeyStore::from_pkcs12(&bytes, password)
-        .map_err(|_| "Sai mật khẩu hoặc tệp .p12 không hợp lệ.".to_string())?;
+    let keystore = load_p12_keystore(path, password)?;
 
     for (_alias, entry) in keystore.entries() {
         if let p12_keystore::KeyStoreEntry::PrivateKeyChain(chain) = entry {

@@ -638,10 +638,7 @@ fn build_cms_signature_if_p12(
     if p12_path.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes =
-        fs::read(p12_path).map_err(|e| format!("Failed reading .p12 '{}': {e}", p12_path))?;
-    let keystore = p12_keystore::KeyStore::from_pkcs12(&bytes, p12_password)
-        .map_err(|e| format!("Failed parsing .p12: {e}"))?;
+    let keystore = cert::load_p12_keystore(Path::new(p12_path), p12_password)?;
 
     for (_alias, entry) in keystore.entries() {
         if let p12_keystore::KeyStoreEntry::PrivateKeyChain(chain) = entry {
