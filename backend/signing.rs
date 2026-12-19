@@ -41,9 +41,11 @@ const CSSLOT_CODEDIRECTORY: u32 = 0x0000_0000;
 const CSSLOT_REQUIREMENTS: u32 = 0x0000_0002;
 const CSSLOT_ENTITLEMENTS: u32 = 0x0000_0005;
 const CSSLOT_DER_ENTITLEMENTS: u32 = 0x0000_0007;
+const CSSLOT_ALTERNATE_CODEDIRECTORIES: u32 = 0x0000_1000;
 const CSSLOT_SIGNATURESLOT: u32 = 0x0001_0000;
 
 const APPLE_WWDR_G3_DER: &[u8] = include_bytes!("../assets/apple_wwdr_g3.der");
+const APPLE_WWDR_G6_DER: &[u8] = include_bytes!("../assets/apple_wwdr_g6.der");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignOptions {
@@ -582,9 +584,23 @@ fn rewrite_nested_bundle_ids(
     }
 }
 
+fn extract_issuer_cn(cert: &Certificate) -> String {
+    for rdn in &cert.tbs_certificate.issuer.0 {
+        for atv in rdn.0.iter() {
+            if atv.oid.to_string() == "2.5.4.3" {
+                if let Ok(s) = std::str::from_utf8(atv.value.value()) {
+                    return s.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
+
 fn build_cms_signature_if_p12(
     p12_path: &str,
     p12_password: &str,
+    cd_sha1: &[u8],
     cd_sha256: &[u8],
 ) -> Result<Vec<u8>, String> {
     if p12_path.is_empty() {
@@ -638,11 +654,19 @@ fn build_cms_signature_if_p12(
                     .map_err(|e| format!("CMS add_certificate failed: {e}"))?;
             }
             if cert_count == 1 {
-                if let Ok(wwdr) = Certificate::from_der(APPLE_WWDR_G3_DER) {
+                let issuer_cn = extract_issuer_cn(&leaf_cert);
+                let wwdr_bytes = if issuer_cn.contains("G6") {
+                    APPLE_WWDR_G6_DER
+                } else {
+                    APPLE_WWDR_G3_DER
+                };
+                if let Ok(wwdr) = Certificate::from_der(wwdr_bytes) {
                     let _ = builder.add_certificate(CertificateChoices::Certificate(wwdr));
                 }
             }
 
+            let cd_sha1_hash = Sha1::digest(cd_sha1);
+            let cd_sha1_sha256 = Sha256::digest(cd_sha1);
             let cd_sha256_hash = Sha256::digest(cd_sha256);
 
             let mut signer_builder = SignerInfoBuilder::new(
@@ -650,15 +674,18 @@ fn build_cms_signature_if_p12(
                 signer_id,
                 digest_alg.clone(),
                 &encap,
-                Some(cd_sha256_hash.as_slice()),
+                Some(cd_sha1_sha256.as_slice()),
             )
             .map_err(|e| format!("CMS SignerInfoBuilder init failed: {e}"))?;
 
-            // 1.2.840.113635.100.9.1: Apple cdhashes XML plist
+            // 1.2.840.113635.100.9.1: Apple cdhashes XML plist (both SHA-1 & truncated SHA-256)
             let mut plist_dict = plist::Dictionary::new();
             plist_dict.insert(
                 "cdhashes".to_string(),
-                Value::Array(vec![Value::Data(cd_sha256_hash[..20].to_vec())]),
+                Value::Array(vec![
+                    Value::Data(cd_sha1_hash.to_vec()),
+                    Value::Data(cd_sha256_hash[..20].to_vec()),
+                ]),
             );
             let mut plist_xml = Vec::new();
             if Value::Dictionary(plist_dict).to_writer_xml(&mut plist_xml).is_ok() {
@@ -839,6 +866,22 @@ fn sign_thin_macho_bytes(
     let adhoc = p12_path.is_empty();
 
     let build_all_slots = |code_slice: &[u8]| -> Result<(Vec<u8>, bool), String> {
+        let cd_sha1 = build_codedirectory_blob(
+            bundle_id,
+            team_id,
+            sig_offset as u32,
+            code_slice,
+            text_base,
+            text_limit,
+            is_main_exec,
+            adhoc,
+            info_plist_bytes,
+            req_blob.as_deref(),
+            code_resources_bytes,
+            ent_xml_blob.as_deref(),
+            ent_der_blob.as_deref(),
+            false,
+        );
         let cd_sha256 = build_codedirectory_blob(
             bundle_id,
             team_id,
@@ -855,7 +898,7 @@ fn sign_thin_macho_bytes(
             ent_der_blob.as_deref(),
             true,
         );
-        let mut slots: Vec<(u32, Vec<u8>)> = vec![(CSSLOT_CODEDIRECTORY, cd_sha256.clone())];
+        let mut slots: Vec<(u32, Vec<u8>)> = vec![(CSSLOT_CODEDIRECTORY, cd_sha1.clone())];
         if let Some(ref rb) = req_blob {
             slots.push((CSSLOT_REQUIREMENTS, rb.clone()));
         }
@@ -865,7 +908,8 @@ fn sign_thin_macho_bytes(
         if let Some(ref deb) = ent_der_blob {
             slots.push((CSSLOT_DER_ENTITLEMENTS, deb.clone()));
         }
-        let cms_der = build_cms_signature_if_p12(p12_path, p12_password, &cd_sha256)?;
+        slots.push((CSSLOT_ALTERNATE_CODEDIRECTORIES, cd_sha256.clone()));
+        let cms_der = build_cms_signature_if_p12(p12_path, p12_password, &cd_sha1, &cd_sha256)?;
         let cms_attached = !cms_der.is_empty();
         if cms_attached {
             slots.push((CSSLOT_SIGNATURESLOT, wrap_blob(CSMAGIC_BLOBWRAPPER, &cms_der)));
@@ -1088,7 +1132,7 @@ fn is_macho_file(path: &Path) -> bool {
     }
     let le = u32::from_le_bytes(buf);
     let be = u32::from_be_bytes(buf);
-    le == MH_MAGIC_64 || be == FAT_MAGIC || be == FAT_MAGIC_64
+    le == MH_MAGIC_64 || le == MH_MAGIC || be == FAT_MAGIC || be == FAT_MAGIC_64
 }
 
 fn sign_standalone_machos_in_dir(
@@ -1167,6 +1211,7 @@ fn sign_bundle_recursive(
     team_id: Option<&str>,
     subject_cn: Option<&str>,
     entitlements_xml: Option<&[u8]>,
+    mp_bytes: Option<&[u8]>,
     p12_path: &str,
     p12_password: &str,
     logs: &mut Vec<String>,
@@ -1183,6 +1228,9 @@ fn sign_bundle_recursive(
                     if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                         if matches!(ext, "framework" | "appex" | "app") {
                             let nested_ent = if ext == "appex" || ext == "app" {
+                                if let Some(mp) = mp_bytes {
+                                    let _ = fs::write(p.join("embedded.mobileprovision"), mp);
+                                }
                                 entitlements_xml
                             } else {
                                 None
@@ -1193,6 +1241,7 @@ fn sign_bundle_recursive(
                                 team_id,
                                 subject_cn,
                                 nested_ent,
+                                mp_bytes,
                                 p12_path,
                                 p12_password,
                                 logs,
@@ -1244,6 +1293,11 @@ fn sign_bundle_recursive(
     let bundle_entitlements =
         entitlements_xml.map(|ent| adapt_entitlements_for_bundle(ent, &bundle_id, team_id));
     let cms_attached = if exec_path.is_file() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&exec_path, fs::Permissions::from_mode(0o755));
+        }
         let cms = attach_code_signature(
             &exec_path,
             &bundle_id,
@@ -1372,6 +1426,7 @@ pub fn sign_ipa(opts: &SignOptions) -> Result<SignResult, String> {
         }
 
         let mut entitlements_xml: Option<Vec<u8>> = None;
+        let mut mp_bytes_buf: Option<Vec<u8>> = None;
         if !opts.mobileprovision_path.is_empty() {
             let mp_bytes = fs::read(&opts.mobileprovision_path)
                 .map_err(|e| format!("Failed reading mobileprovision: {e}"))?;
@@ -1381,6 +1436,7 @@ pub fn sign_ipa(opts: &SignOptions) -> Result<SignResult, String> {
             if let Ok(ent) = cert::extract_mobileprovision_entitlements_xml(&mp_bytes) {
                 entitlements_xml = Some(ent);
             }
+            mp_bytes_buf = Some(mp_bytes);
         }
 
         let exec_path = app_dir.join(&executable_name);
@@ -1416,6 +1472,7 @@ pub fn sign_ipa(opts: &SignOptions) -> Result<SignResult, String> {
             team_id.as_deref(),
             subject_cn.as_deref(),
             entitlements_xml.as_deref(),
+            mp_bytes_buf.as_deref(),
             &opts.p12_path,
             &opts.p12_password,
             &mut logs,

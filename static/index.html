@@ -108,12 +108,13 @@
       <p>Cài ESign, KSign, Feather, GBox, LCSign và kiểm tra chứng chỉ .p12</p>
     </div>
 
-    <section aria-labelledby="certSectionTitle">
-      <div class="section-header">
-        <h2 id="certSectionTitle">Chứng chỉ</h2>
-      </div>
+    <div class="workbench-cols">
+      <section aria-labelledby="certSectionTitle">
+        <div class="section-header">
+          <h2 id="certSectionTitle">Chứng chỉ</h2>
+        </div>
 
-      <div class="ios-card">
+        <div class="ios-card">
         <div class="segmented" role="tablist" aria-label="Phương thức nạp chứng chỉ">
           <button type="button" class="seg-btn active" role="tab" aria-selected="true" data-tab="tab-udid">Tra cứu UDID</button>
           <button type="button" class="seg-btn" role="tab" aria-selected="false" data-tab="tab-upload">Tải tệp chứng chỉ</button>
@@ -204,31 +205,34 @@
       </div>
     </section>
 
-    <section aria-labelledby="appSectionTitle">
-      <div class="section-header">
-        <h2 id="appSectionTitle">Ứng dụng</h2>
-      </div>
-
-      <div class="ios-card ios-card--flush">
-        <div class="app-list" id="appGrid" role="radiogroup" aria-label="Danh sách ứng dụng"></div>
-      </div>
-    </section>
-
-    <section class="sign-actions" aria-label="Thao tác ký IPA">
-      <button type="button" class="btn btn--full" id="btnStartSign" disabled>Ký ứng dụng</button>
-
-      <div class="progress-wrap" id="signProgressWrap" hidden>
-        <div class="progress-head">
-          <span id="signProgressLabel">Đang xử lý</span>
-          <span class="num" id="signProgressPct">0%</span>
+    <div class="workbench-right">
+      <section aria-labelledby="appSectionTitle">
+        <div class="section-header">
+          <h2 id="appSectionTitle">Ứng dụng</h2>
         </div>
-        <div class="progress-track">
-          <div class="progress-fill" id="signProgressFill"></div>
-        </div>
-      </div>
 
-      <div class="status-banner" id="signStatusBanner" hidden></div>
-    </section>
+        <div class="ios-card ios-card--flush">
+          <div class="app-list" id="appGrid" role="radiogroup" aria-label="Danh sách ứng dụng"></div>
+        </div>
+      </section>
+
+      <section class="sign-actions" aria-label="Thao tác ký IPA">
+        <button type="button" class="btn btn--full" id="btnStartSign" disabled>Ký ứng dụng</button>
+
+        <div class="progress-wrap" id="signProgressWrap" hidden>
+          <div class="progress-head">
+            <span id="signProgressLabel">Đang xử lý</span>
+            <span class="num" id="signProgressPct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="signProgressFill"></div>
+          </div>
+        </div>
+
+        <div class="status-banner" id="signStatusBanner" hidden></div>
+      </section>
+    </div>
+    </div>
 
     <section aria-labelledby="faqSectionTitle">
       <div class="section-header">
