@@ -263,17 +263,43 @@ async function lookupByUdid(force = false) {
 }
 
 function handleSelectedFiles(fileList) {
-  const files = Array.from(fileList || []);
-  state.selectedFiles = files;
-  if (files.length === 0) {
-    el.certDropzone.classList.remove("has-files");
-    el.uploadTitle.textContent = "Chọn tệp chứng chỉ";
-    el.uploadDesc.textContent = "Chọn 1 tệp .zip hoặc chọn cùng lúc .p12 và .mobileprovision";
-    return;
+  const incoming = Array.from(fileList || []);
+  if (incoming.length === 0) return;
+
+  const hasZip = incoming.some((f) => f.name.toLowerCase().endsWith(".zip"));
+  if (hasZip) {
+    state.selectedFiles = incoming;
+  } else {
+    const byExt = new Map();
+    for (const f of state.selectedFiles) {
+      const lower = f.name.toLowerCase();
+      if (lower.endsWith(".p12")) byExt.set("p12", f);
+      else if (lower.endsWith(".mobileprovision")) byExt.set("mp", f);
+    }
+    for (const f of incoming) {
+      const lower = f.name.toLowerCase();
+      if (lower.endsWith(".p12")) byExt.set("p12", f);
+      else if (lower.endsWith(".mobileprovision")) byExt.set("mp", f);
+      else byExt.set(lower, f);
+    }
+    state.selectedFiles = Array.from(byExt.values());
   }
+
+  const files = state.selectedFiles;
   el.certDropzone.classList.add("has-files");
   el.uploadTitle.textContent = `Đã chọn ${files.length} tệp`;
   el.uploadDesc.textContent = files.map((f) => f.name).join(", ");
+
+  const hasP12 = files.some((f) => f.name.toLowerCase().endsWith(".p12"));
+  const hasMp = files.some((f) => f.name.toLowerCase().endsWith(".mobileprovision"));
+
+  if (hasZip || (hasP12 && hasMp)) {
+    uploadManualCert();
+  } else if (hasP12 && !hasMp) {
+    showBanner(el.certStatusBanner, "Đã nhận tệp .p12, vui lòng chọn thêm tệp .mobileprovision.");
+  } else if (hasMp && !hasP12) {
+    showBanner(el.certStatusBanner, "Đã nhận tệp .mobileprovision, vui lòng chọn thêm tệp .p12.");
+  }
 }
 
 async function uploadManualCert() {
@@ -415,6 +441,7 @@ el.deviceUdid.addEventListener("keydown", (e) => {
 
 el.certFileInput.addEventListener("change", (e) => {
   handleSelectedFiles(e.target.files);
+  el.certFileInput.value = "";
 });
 
 el.certDropzone.addEventListener("dragover", (e) => {
