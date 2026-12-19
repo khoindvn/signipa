@@ -400,7 +400,11 @@ async fn api_udid_callback(headers: HeaderMap, body: axum::body::Bytes) -> Respo
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .collect();
-    Redirect::permanent(&format!("{origin}/?udid={encoded}")).into_response()
+    (
+        StatusCode::MOVED_PERMANENTLY,
+        [(header::LOCATION, format!("{origin}/?udid={encoded}"))],
+    )
+        .into_response()
 }
 
 fn extract_udid_from_plist(xml: &str) -> Option<String> {
