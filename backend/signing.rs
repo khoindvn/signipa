@@ -1359,7 +1359,7 @@ pub fn sign_ipa(opts: &SignOptions) -> Result<SignResult, String> {
         }
 
         if opts.inject_signing_assets && !opts.p12_path.is_empty() && !opts.mobileprovision_path.is_empty() {
-            let assets_dir = app_dir.join("signing-assets").join("example");
+            let assets_dir = app_dir.join("signing-assets").join("cert");
             fs::create_dir_all(&assets_dir)
                 .map_err(|e| format!("Failed creating signing-assets dir: {e}"))?;
             fs::copy(&opts.p12_path, assets_dir.join("cert.p12"))
@@ -1368,7 +1368,7 @@ pub fn sign_ipa(opts: &SignOptions) -> Result<SignResult, String> {
                 .map_err(|e| format!("Failed copying cert.mobileprovision into signing-assets: {e}"))?;
             fs::write(assets_dir.join("cert.txt"), opts.p12_password.as_bytes())
                 .map_err(|e| format!("Failed writing cert.txt into signing-assets: {e}"))?;
-            logs.push("Injected signing-assets/example/{cert.p12,cert.mobileprovision,cert.txt}".to_string());
+            logs.push("Injected signing-assets/cert/{cert.p12,cert.mobileprovision,cert.txt}".to_string());
         }
 
         let mut entitlements_xml: Option<Vec<u8>> = None;
