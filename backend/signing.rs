@@ -1235,13 +1235,18 @@ fn sign_bundle_recursive(
 ) -> Result<(usize, usize, bool), String> {
     let mut nested_signed = 0usize;
 
-    for sub in ["Frameworks", "PlugIns", "Extensions", "Watch"] {
-        let sub_dir = bundle_dir.join(sub);
+    for sub_dir in [
+        bundle_dir.to_path_buf(),
+        bundle_dir.join("Frameworks"),
+        bundle_dir.join("PlugIns"),
+        bundle_dir.join("Extensions"),
+        bundle_dir.join("Watch"),
+    ] {
         if let Ok(entries) = fs::read_dir(&sub_dir) {
             let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
             paths.sort();
             for p in paths {
-                if p.is_dir() {
+                if p.is_dir() && p != bundle_dir {
                     if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
                         if matches!(ext, "framework" | "appex" | "app") {
                             let stale_mp = p.join("embedded.mobileprovision");
