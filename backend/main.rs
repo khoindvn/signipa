@@ -1545,8 +1545,9 @@ async fn api_v1_signed_info(
     .into_response()
 }
 
-async fn api_docs(headers: HeaderMap) -> Response {
-    let origin = resolve_origin(&headers);
+async fn api_docs() -> Response {
+    const API_BASE: &str = "https://signipa-whml.onrender.com";
+    let origin = API_BASE;
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="vi">
@@ -1579,7 +1580,7 @@ async fn api_docs(headers: HeaderMap) -> Response {
   <div class="wrap">
     <div class="card">
       <h1>SignApps Public API</h1>
-      <p class="muted">Base URL: <code>{origin}</code> · Hỗ trợ CORS cho mọi website.</p>
+      <p class="muted">Base URL: <code>{origin}</code> · Gọi trực tiếp URL này để không tốn giới hạn request của Cloudflare Pages · Hỗ trợ CORS cho mọi website.</p>
       <p><a href="/">← Quay lại trang chính</a></p>
     </div>
 

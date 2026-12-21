@@ -1,8 +1,8 @@
 # SignApps Public API
 
-- **Base URL:** `https://signapps.pages.dev` (hoặc `https://signipa-whml.onrender.com`)
+- **Base URL:** `https://signipa-whml.onrender.com` (gọi trực tiếp máy chủ API, không đi qua `signapps.pages.dev` để khỏi tốn giới hạn request của Cloudflare Pages)
 - **CORS:** Bật sẵn cho mọi domain (`*`), gọi trực tiếp từ frontend website khác được.
-- **Trang xem docs trực tiếp:** `https://signapps.pages.dev/api/docs`
+- **Trang xem docs trực tiếp:** `https://signipa-whml.onrender.com/api/docs`
 
 ---
 
@@ -30,7 +30,7 @@ Content-Type: multipart/form-data
 
 **Ví dụ cURL:**
 ```bash
-curl -X POST https://signapps.pages.dev/api/v1/check-cert \
+curl -X POST https://signipa-whml.onrender.com/api/v1/check-cert \
   -F "files=@cert.zip" \
   -F "password=1"
 ```
@@ -80,7 +80,7 @@ form.append("appId", "esign2");
 form.append("files", certZipFile); // hoặc append("p12", p12File) + append("mobileprovision", mpFile)
 form.append("password", "1");
 
-const res = await fetch("https://signapps.pages.dev/api/v1/sign", {
+const res = await fetch("https://signipa-whml.onrender.com/api/v1/sign", {
   method: "POST",
   body: form,
 });
@@ -97,7 +97,7 @@ if (data.success) {
 ### Ví dụ PHP (cURL)
 ```php
 <?php
-$ch = curl_init("https://signapps.pages.dev/api/v1/sign");
+$ch = curl_init("https://signipa-whml.onrender.com/api/v1/sign");
 curl_setopt_array($ch, [
   CURLOPT_POST => true,
   CURLOPT_RETURNTRANSFER => true,
@@ -112,7 +112,7 @@ $res = json_decode(curl_exec($ch), true);
 curl_close($ch);
 
 // $res["installUrl"] -> itms-services://...
-// $res["downloadUrl"] -> https://signapps.pages.dev/signed/.../app.ipa
+// $res["downloadUrl"] -> https://signipa-whml.onrender.com/signed/.../app.ipa
 ```
 
 **Phản hồi:**
@@ -125,10 +125,10 @@ curl_close($ch);
   "bundleId": "p3.xyz.khoindvn.esign.rebuilt",
   "version": "5.0.2",
   "sizeBytes": 2912345,
-  "installUrl": "itms-services://?action=download-manifest&url=https://signapps.pages.dev/signed/d6614defdeba/manifest.plist",
-  "manifestUrl": "https://signapps.pages.dev/signed/d6614defdeba/manifest.plist",
-  "downloadUrl": "https://signapps.pages.dev/signed/d6614defdeba/app.ipa",
-  "shortUrl": "https://signapps.pages.dev/install?id=d6614defdeba",
+  "installUrl": "itms-services://?action=download-manifest&url=https://signipa-whml.onrender.com/signed/d6614defdeba/manifest.plist",
+  "manifestUrl": "https://signipa-whml.onrender.com/signed/d6614defdeba/manifest.plist",
+  "downloadUrl": "https://signipa-whml.onrender.com/signed/d6614defdeba/app.ipa",
+  "shortUrl": "https://signipa-whml.onrender.com/install?id=d6614defdeba",
   "qrSvg": "<svg ...>...</svg>",
   "cert": {
     "commonName": "iPhone Developer: ...",
@@ -157,7 +157,7 @@ Trả về JSON link `installUrl`, `manifestUrl`, `downloadUrl`, `shortUrl`. Fil
 
 Cho nút trên website của bạn trỏ thẳng tới:
 ```html
-<a href="https://signapps.pages.dev/api/udid.mobileconfig">Lấy UDID thiết bị</a>
+<a href="https://signipa-whml.onrender.com/api/udid.mobileconfig">Lấy UDID thiết bị</a>
 ```
 
-Sau khi cài hồ sơ trên iPhone/iPad, thiết bị sẽ tự mở lại `https://signapps.pages.dev/?udid=<UDID>`.
+Sau khi cài hồ sơ trên iPhone/iPad, thiết bị sẽ tự mở lại `https://signipa-whml.onrender.com/?udid=<UDID>`.
