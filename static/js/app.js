@@ -42,10 +42,8 @@ const el = {
   signStatusBanner: document.getElementById("signStatusBanner"),
   resultModal: document.getElementById("resultModal"),
   modalMeta: document.getElementById("modalMeta"),
-  qrContainer: document.getElementById("qrContainer"),
   btnInstallOta: document.getElementById("btnInstallOta"),
   btnCopyInstallLink: document.getElementById("btnCopyInstallLink"),
-  btnDownloadSignedIpa: document.getElementById("btnDownloadSignedIpa"),
   btnCloseModal: document.getElementById("btnCloseModal"),
 };
 
@@ -375,9 +373,7 @@ async function startSigning() {
     setProgress(100, "Hoàn tất ký IPA");
     const sizeMb = (data.sizeBytes / (1024 * 1024)).toFixed(1);
     el.modalMeta.textContent = `${data.appName} v${data.version}, ${sizeMb} MB`;
-    el.qrContainer.innerHTML = data.qrSvg || "";
     el.btnInstallOta.href = data.installUrl;
-    el.btnDownloadSignedIpa.href = data.downloadUrl;
     state.lastInstallUrl = data.shortUrl || data.installUrl;
     el.resultModal.hidden = false;
   } catch {

@@ -1094,7 +1094,6 @@ async fn install_page(
     let origin = resolve_origin(&headers);
     let manifest_url = format!("{origin}/signed/{id}/manifest.plist");
     let itms_url = format!("itms-services://?action=download-manifest&url={manifest_url}");
-    let download_url = format!("{origin}/signed/{id}/app.ipa");
 
     let html = format!(
         r#"<!DOCTYPE html>
@@ -1122,7 +1121,6 @@ async fn install_page(
       <p class="install-sub">Hộp thoại cài đặt iOS sẽ tự động bật lên trên Safari. Nếu chưa thấy, bấm nút bên dưới.</p>
       <div class="install-actions">
         <a href="{}" class="btn">Cài đặt trực tiếp (OTA)</a>
-        <a href="{}" class="btn btn--line">Tải tệp .ipa</a>
       </div>
     </section>
   </main>
@@ -1134,9 +1132,504 @@ async fn install_page(
         xml_escape(&meta.app_name),
         xml_escape(&meta.app_name),
         xml_escape(&itms_url),
-        xml_escape(&download_url),
     );
 
+    Html(html).into_response()
+}
+
+async fn api_v1_check_cert(
+    State(state): State<AppState>,
+    mut multipart: Multipart,
+) -> Response {
+    let tmp_dir = std::env::temp_dir().join(format!("signapps_chk_{}", uuid::Uuid::new_v4().simple()));
+    let unpacked_dir = tmp_dir.join("unpacked");
+    if let Err(e) = fs::create_dir_all(&unpacked_dir) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Lỗi tạo thư mục tạm: {e}"));
+    }
+
+    let mut password_input: Option<String> = None;
+    let mut uploaded_zip: Option<Vec<u8>> = None;
+    let mut uploaded_p12: Option<Vec<u8>> = None;
+    let mut uploaded_mp: Option<Vec<u8>> = None;
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        let file_name = field.file_name().unwrap_or("").to_string();
+        if name == "password" {
+            if let Ok(txt) = field.text().await {
+                password_input = Some(txt);
+            }
+            continue;
+        }
+        let Ok(bytes) = field.bytes().await else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let lower = file_name.to_ascii_lowercase();
+        if lower.ends_with(".zip") || bytes.starts_with(b"PK") {
+            uploaded_zip = Some(bytes.to_vec());
+        } else if lower.ends_with(".p12") {
+            uploaded_p12 = Some(bytes.to_vec());
+        } else if lower.ends_with(".mobileprovision") {
+            uploaded_mp = Some(bytes.to_vec());
+        } else if lower == "cert.txt" || lower == "password.txt" {
+            if let Ok(txt) = String::from_utf8(bytes.to_vec()) {
+                let t = txt.trim().to_string();
+                if !t.is_empty() && password_input.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    password_input = Some(t);
+                }
+            }
+        }
+    }
+
+    let zip_path = tmp_dir.join("certificate.zip");
+    if let Some(zip_bytes) = uploaded_zip {
+        if fs::write(&zip_path, &zip_bytes).is_err() || archive::extract_zip(&zip_path, &unpacked_dir).is_err() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return json_err(StatusCode::BAD_REQUEST, "Tệp ZIP chứng chỉ không hợp lệ.");
+        }
+    } else if let Some(p12_bytes) = uploaded_p12 {
+        if fs::write(unpacked_dir.join("cert.p12"), &p12_bytes).is_err() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi lưu tệp .p12.");
+        }
+        if let Some(mp_bytes) = uploaded_mp {
+            let _ = fs::write(unpacked_dir.join("cert.mobileprovision"), &mp_bytes);
+        }
+    } else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Vui lòng gửi tệp .zip chứng chỉ hoặc tệp .p12 (kèm .mobileprovision nếu có).",
+        );
+    }
+
+    let Some(p12_path) = find_file_with_ext(&unpacked_dir, "p12") else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return json_err(StatusCode::BAD_REQUEST, "Không tìm thấy tệp .p12.");
+    };
+    let mp_path = find_file_with_ext(&unpacked_dir, "mobileprovision");
+
+    let user_pw = password_input.unwrap_or_default().trim().to_string();
+    let detected_pw = find_cert_password(&unpacked_dir);
+    let password = if !user_pw.is_empty() && user_pw != "1" {
+        user_pw
+    } else if let Some(dp) = detected_pw {
+        dp
+    } else if !user_pw.is_empty() {
+        user_pw
+    } else {
+        "1".to_string()
+    };
+
+    let p12_info = match cert::parse_p12_file(&p12_path, &password) {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return json_err(StatusCode::BAD_REQUEST, &e);
+        }
+    };
+    let mp_info = mp_path.as_deref().and_then(|p| cert::parse_mobileprovision_file(p).ok());
+    let ocsp = cert::check_apple_ocsp(&state.http, &p12_info.leaf_der, &p12_info.issuer_cn).await;
+    let revocation_status =
+        compute_revocation_status(ocsp.revoked, &ocsp.status, p12_info.days_left);
+
+    let team_id = if !p12_info.org_unit.is_empty() {
+        p12_info.org_unit.clone()
+    } else {
+        mp_info
+            .as_ref()
+            .and_then(|m| m.team_identifiers.first().cloned())
+            .unwrap_or_default()
+    };
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    Json(json!({
+        "success": true,
+        "cert": {
+            "commonName": p12_info.common_name,
+            "teamName": mp_info.as_ref().map(|m| m.team_name.as_str()).unwrap_or(""),
+            "teamId": team_id,
+            "expiresAt": p12_info.expires_at,
+            "expiresDisplay": p12_info.expires_display,
+            "daysLeft": p12_info.days_left,
+            "deviceCount": mp_info.as_ref().map(|m| m.device_count).unwrap_or(0),
+            "provisionsAll": mp_info.as_ref().map(|m| m.provisions_all).unwrap_or(false),
+            "revocationStatus": revocation_status,
+            "revoked": ocsp.revoked,
+        }
+    }))
+    .into_response()
+}
+
+async fn api_v1_sign(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Response {
+    let tmp_dir = std::env::temp_dir().join(format!("signapps_v1_{}", uuid::Uuid::new_v4().simple()));
+    let unpacked_dir = tmp_dir.join("unpacked");
+    if let Err(e) = fs::create_dir_all(&unpacked_dir) {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Lỗi tạo thư mục tạm: {e}"));
+    }
+
+    let mut app_id = String::new();
+    let mut app_name = String::new();
+    let mut bundle_id = String::new();
+    let mut password_input: Option<String> = None;
+    let mut uploaded_zip: Option<Vec<u8>> = None;
+    let mut uploaded_p12: Option<Vec<u8>> = None;
+    let mut uploaded_mp: Option<Vec<u8>> = None;
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        let name = field.name().unwrap_or("").to_string();
+        let file_name = field.file_name().unwrap_or("").to_string();
+        match name.as_str() {
+            "appId" | "app_id" | "app" => {
+                if let Ok(txt) = field.text().await {
+                    app_id = txt.trim().to_ascii_lowercase();
+                }
+                continue;
+            }
+            "appName" | "app_name" | "name" => {
+                if let Ok(txt) = field.text().await {
+                    app_name = txt.trim().to_string();
+                }
+                continue;
+            }
+            "bundleId" | "bundle_id" | "identifier" => {
+                if let Ok(txt) = field.text().await {
+                    bundle_id = txt.trim().to_string();
+                }
+                continue;
+            }
+            "password" | "p12Password" => {
+                if let Ok(txt) = field.text().await {
+                    password_input = Some(txt);
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        let Ok(bytes) = field.bytes().await else {
+            continue;
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let lower = file_name.to_ascii_lowercase();
+        if lower.ends_with(".zip") || bytes.starts_with(b"PK") {
+            uploaded_zip = Some(bytes.to_vec());
+        } else if lower.ends_with(".p12") || name == "p12" {
+            uploaded_p12 = Some(bytes.to_vec());
+        } else if lower.ends_with(".mobileprovision") || name == "mobileprovision" {
+            uploaded_mp = Some(bytes.to_vec());
+        } else if lower == "cert.txt" || lower == "password.txt" {
+            if let Ok(txt) = String::from_utf8(bytes.to_vec()) {
+                let t = txt.trim().to_string();
+                if !t.is_empty() && password_input.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                    password_input = Some(t);
+                }
+            }
+        }
+    }
+
+    let Some(app) = ALLOWED_APPS.iter().find(|a| a.id == app_id.as_str()) else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "appId không hợp lệ. Hỗ trợ: esign2, feather, gbox, ksign, lcsign, scarlet.",
+        );
+    };
+
+    let zip_path = tmp_dir.join("certificate.zip");
+    if let Some(zip_bytes) = uploaded_zip {
+        if fs::write(&zip_path, &zip_bytes).is_err() || archive::extract_zip(&zip_path, &unpacked_dir).is_err() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return json_err(StatusCode::BAD_REQUEST, "Tệp ZIP chứng chỉ không hợp lệ.");
+        }
+    } else if let (Some(p12_bytes), Some(mp_bytes)) = (uploaded_p12, uploaded_mp) {
+        if fs::write(unpacked_dir.join("cert.p12"), &p12_bytes).is_err()
+            || fs::write(unpacked_dir.join("cert.mobileprovision"), &mp_bytes).is_err()
+        {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi lưu tệp chứng chỉ.");
+        }
+    } else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "Vui lòng gửi 1 tệp .zip chứng chỉ hoặc cả hai tệp .p12 và .mobileprovision.",
+        );
+    }
+
+    let Some(p12_path) = find_file_with_ext(&unpacked_dir, "p12") else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return json_err(StatusCode::BAD_REQUEST, "Không tìm thấy tệp .p12.");
+    };
+    let Some(mp_path) = find_file_with_ext(&unpacked_dir, "mobileprovision") else {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return json_err(StatusCode::BAD_REQUEST, "Không tìm thấy tệp .mobileprovision.");
+    };
+
+    let user_pw = password_input.unwrap_or_default().trim().to_string();
+    let detected_pw = find_cert_password(&unpacked_dir);
+    let password = if !user_pw.is_empty() && user_pw != "1" {
+        user_pw
+    } else if let Some(dp) = detected_pw {
+        dp
+    } else if !user_pw.is_empty() {
+        user_pw
+    } else {
+        "1".to_string()
+    };
+
+    let p12_info = match cert::parse_p12_file(&p12_path, &password) {
+        Ok(info) => info,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return json_err(StatusCode::BAD_REQUEST, &e);
+        }
+    };
+    let mp_info = cert::parse_mobileprovision_file(&mp_path).ok();
+    let ocsp = cert::check_apple_ocsp(&state.http, &p12_info.leaf_der, &p12_info.issuer_cn).await;
+    let revocation_status =
+        compute_revocation_status(ocsp.revoked, &ocsp.status, p12_info.days_left);
+
+    let source_ipa = state.ipas_dir.join(app.file);
+    if !source_ipa.is_file() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return json_err(StatusCode::NOT_FOUND, "Không tìm thấy tệp IPA gốc trên máy chủ.");
+    }
+
+    cleanup_old_dirs(&state.signed_dir, Duration::from_secs(30 * 60), 8);
+
+    let sign_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+    let out_dir = state.signed_dir.join(&sign_id);
+    if let Err(e) = fs::create_dir_all(&out_dir) {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, &format!("Lỗi tạo thư mục ký: {e}"));
+    }
+    let out_ipa = out_dir.join("app.ipa");
+
+    let opts = signing::SignOptions {
+        ipa_path: source_ipa.to_string_lossy().to_string(),
+        output_ipa_path: out_ipa.to_string_lossy().to_string(),
+        p12_path: p12_path.to_string_lossy().to_string(),
+        p12_password: password,
+        mobileprovision_path: mp_path.to_string_lossy().to_string(),
+        app_name,
+        bundle_id,
+        version: String::new(),
+        inject_signing_assets: app.inject_signing_assets,
+        zip_level: 1,
+    };
+
+    let sign_res = tokio::task::spawn_blocking(move || signing::sign_ipa(&opts)).await;
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    let result = match sign_res {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            let _ = fs::remove_dir_all(&out_dir);
+            return json_err(StatusCode::BAD_REQUEST, &format!("Ký IPA thất bại: {e}"));
+        }
+        Err(_) => {
+            let _ = fs::remove_dir_all(&out_dir);
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Lỗi hệ thống khi xử lý ký IPA.");
+        }
+    };
+
+    let meta = SignedMeta {
+        id: sign_id.clone(),
+        app_id: app.id.to_string(),
+        app_name: result.final_app_name.clone(),
+        bundle_id: result.final_bundle_id.clone(),
+        version: result.final_version.clone(),
+        icon: app.icon.to_string(),
+        size_bytes: result.output_bytes,
+    };
+    let _ = fs::write(
+        out_dir.join("meta.json"),
+        serde_json::to_vec(&meta).unwrap_or_default(),
+    );
+
+    let origin = resolve_origin(&headers);
+    let manifest_url = format!("{origin}/signed/{sign_id}/manifest.plist");
+    let download_url = format!("{origin}/signed/{sign_id}/app.ipa");
+    let install_url = format!("itms-services://?action=download-manifest&url={manifest_url}");
+    let short_url = format!("{origin}/install?id={sign_id}");
+
+    let qr_svg = QrCode::new(short_url.as_bytes())
+        .map(|code| {
+            code.render::<svg::Color>()
+                .min_dimensions(180, 180)
+                .dark_color(svg::Color("#1c1c1e"))
+                .light_color(svg::Color("#f2f2f7"))
+                .build()
+        })
+        .unwrap_or_default();
+
+    let team_id = if !p12_info.org_unit.is_empty() {
+        p12_info.org_unit.clone()
+    } else {
+        mp_info
+            .as_ref()
+            .and_then(|m| m.team_identifiers.first().cloned())
+            .unwrap_or_default()
+    };
+
+    Json(json!({
+        "success": true,
+        "id": sign_id,
+        "appId": meta.app_id,
+        "appName": meta.app_name,
+        "bundleId": meta.bundle_id,
+        "version": meta.version,
+        "sizeBytes": meta.size_bytes,
+        "installUrl": install_url,
+        "manifestUrl": manifest_url,
+        "downloadUrl": download_url,
+        "shortUrl": short_url,
+        "qrSvg": qr_svg,
+        "cert": {
+            "commonName": p12_info.common_name,
+            "teamId": team_id,
+            "expiresDisplay": p12_info.expires_display,
+            "daysLeft": p12_info.days_left,
+            "revocationStatus": revocation_status,
+            "revoked": ocsp.revoked,
+        }
+    }))
+    .into_response()
+}
+
+async fn api_v1_signed_info(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if !is_valid_id(&id) {
+        return json_err(StatusCode::BAD_REQUEST, "Mã phiên ký không hợp lệ.");
+    }
+    let meta_path = state.signed_dir.join(&id).join("meta.json");
+    let Ok(bytes) = fs::read(&meta_path) else {
+        return json_err(StatusCode::NOT_FOUND, "Tệp đã ký không tồn tại hoặc đã hết hạn.");
+    };
+    let Ok(meta) = serde_json::from_slice::<SignedMeta>(&bytes) else {
+        return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Metadata lỗi.");
+    };
+    let origin = resolve_origin(&headers);
+    let manifest_url = format!("{origin}/signed/{id}/manifest.plist");
+    let download_url = format!("{origin}/signed/{id}/app.ipa");
+    let install_url = format!("itms-services://?action=download-manifest&url={manifest_url}");
+    let short_url = format!("{origin}/install?id={id}");
+
+    Json(json!({
+        "success": true,
+        "id": meta.id,
+        "appId": meta.app_id,
+        "appName": meta.app_name,
+        "bundleId": meta.bundle_id,
+        "version": meta.version,
+        "sizeBytes": meta.size_bytes,
+        "installUrl": install_url,
+        "manifestUrl": manifest_url,
+        "downloadUrl": download_url,
+        "shortUrl": short_url,
+    }))
+    .into_response()
+}
+
+async fn api_docs(headers: HeaderMap) -> Response {
+    let origin = resolve_origin(&headers);
+    let html = format!(
+        r#"<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>API Docs — SignApps</title>
+  <style>
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{
+      background: #f2f2f7;
+      color: #1c1c1e;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+      padding: 20px 16px 40px;
+    }}
+    .wrap {{ max-width: 760px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }}
+    .card {{ background: #fff; border: 1px solid rgba(60,60,67,.12); border-radius: 14px; padding: 16px; }}
+    h1 {{ font-size: 20px; font-weight: 700; margin-bottom: 4px; }}
+    h2 {{ font-size: 15px; font-weight: 700; margin-bottom: 8px; }}
+    p {{ color: #48484a; margin-bottom: 8px; }}
+    .muted {{ color: #8e8e93; font-size: 13px; }}
+    .ep {{ display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; font-weight: 600; background: #e8f2ff; color: #0066d6; padding: 2px 8px; border-radius: 6px; margin-right: 6px; }}
+    pre {{ background: #f2f2f7; border: 1px solid rgba(60,60,67,.1); border-radius: 10px; padding: 12px; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5; margin-top: 6px; }}
+    a {{ color: #007aff; text-decoration: none; }}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>SignApps Public API</h1>
+      <p class="muted">Base URL: <code>{origin}</code> · Hỗ trợ CORS cho mọi website.</p>
+      <p><a href="/">← Quay lại trang chính</a></p>
+    </div>
+
+    <div class="card">
+      <h2><span class="ep">GET</span>/api/v1/apps</h2>
+      <p>Lấy danh sách 6 ứng dụng hỗ trợ (<code>esign2</code>, <code>feather</code>, <code>gbox</code>, <code>ksign</code>, <code>lcsign</code>, <code>scarlet</code>).</p>
+    </div>
+
+    <div class="card">
+      <h2><span class="ep">POST</span>/api/v1/check-cert</h2>
+      <p>Kiểm tra hạn sử dụng và trạng thái thu hồi Apple OCSP của tệp chứng chỉ (<code>multipart/form-data</code>).</p>
+      <pre>curl -X POST {origin}/api/v1/check-cert \
+  -F "files=@cert.zip" \
+  -F "password=1"</pre>
+    </div>
+
+    <div class="card">
+      <h2><span class="ep">POST</span>/api/v1/sign</h2>
+      <p>Ký trực tiếp 1 trong 6 ứng dụng trong 1 lần gọi (<code>multipart/form-data</code>). Truyền <code>appId</code>, <code>files</code> (hoặc <code>p12</code> + <code>mobileprovision</code>), tuỳ chọn <code>password</code>, <code>appName</code>, <code>bundleId</code>.</p>
+      <pre>curl -X POST {origin}/api/v1/sign \
+  -F "appId=esign2" \
+  -F "files=@cert.zip" \
+  -F "password=1"</pre>
+      <pre>const form = new FormData();
+form.append("appId", "esign2");
+form.append("files", certZipFile); // hoặc append("p12", p12File) + append("mobileprovision", mpFile)
+form.append("password", "1");
+
+const res = await fetch("{origin}/api/v1/sign", {{ method: "POST", body: form }});
+const data = await res.json();
+// data.installUrl  -> itms-services://...
+// data.downloadUrl -> link tải .ipa
+// data.shortUrl    -> trang cài đặt trực tiếp
+// data.qrSvg       -> mã QR SVG</pre>
+    </div>
+
+    <div class="card">
+      <h2><span class="ep">GET</span>/api/v1/signed/:id</h2>
+      <p>Lấy lại thông tin &amp; link cài OTA của một phiên ký (tồn tại tối đa 30 phút).</p>
+    </div>
+
+    <div class="card">
+      <h2><span class="ep">GET</span>/api/udid.mobileconfig</h2>
+      <p>Link tải cấu hình lấy UDID tự động trên Safari iOS. Sau khi cài, thiết bị tự quay về <code>/?udid=...</code>.</p>
+    </div>
+  </div>
+</body>
+</html>"#,
+        origin = xml_escape(&origin)
+    );
     Html(html).into_response()
 }
 
@@ -1162,6 +1655,11 @@ async fn main() {
     let app = Router::new()
         .route("/api/health", get(api_health))
         .route("/api/apps", get(api_apps))
+        .route("/api/docs", get(api_docs))
+        .route("/api/v1/apps", get(api_apps))
+        .route("/api/v1/check-cert", post(api_v1_check_cert))
+        .route("/api/v1/sign", post(api_v1_sign))
+        .route("/api/v1/signed/{id}", get(api_v1_signed_info))
         .route("/api/udid.mobileconfig", get(api_udid_mobileconfig))
         .route("/api/udid-callback", post(api_udid_callback))
         .route("/api/certificate/{udid}", get(api_lookup_certificate))
