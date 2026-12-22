@@ -1,3 +1,6 @@
+const API_BASE = "https://signipa-whml.onrender.com";
+const apiUrl = (path) => (!path || /^https?:\/\//i.test(path) ? path : `${API_BASE}${path}`);
+
 const state = {
   apps: [],
   selectedAppId: "esign2",
@@ -16,6 +19,7 @@ const el = {
   tabUpload: document.getElementById("tab-upload"),
   deviceUdid: document.getElementById("deviceUdid"),
   btnPasteUdid: document.getElementById("btnPasteUdid"),
+  btnGetUdid: document.getElementById("btnGetUdid"),
   btnQueryCert: document.getElementById("btnQueryCert"),
   certDropzone: document.getElementById("certDropzone"),
   certFileInput: document.getElementById("certFileInput"),
@@ -80,7 +84,7 @@ function switchTab(targetId) {
 
 function renderCertSummary(data) {
   state.certToken = data.certToken;
-  state.certDownloadUrl = data.downloadZipUrl;
+  state.certDownloadUrl = apiUrl(data.downloadZipUrl);
 
   const c = data.cert || {};
   el.certCommonName.textContent = c.commonName || c.teamName || "Chứng chỉ Apple";
@@ -117,7 +121,7 @@ function renderCertSummary(data) {
     showBanner(el.certStatusBanner, "Đã nạp chứng chỉ, sẵn sàng ký IPA.", "ok");
   }
 
-  el.btnDownloadCertZip.href = data.downloadZipUrl;
+  el.btnDownloadCertZip.href = apiUrl(data.downloadZipUrl);
   el.certSummary.hidden = false;
   updateSignButtonState();
 }
@@ -153,7 +157,7 @@ function renderApps() {
 
 async function loadApps() {
   try {
-    const res = await fetch("/api/apps");
+    const res = await fetch(apiUrl("/api/apps"));
     const data = await res.json();
     if (data.success && Array.isArray(data.apps)) {
       state.apps = data.apps;
@@ -170,7 +174,7 @@ async function loadApps() {
 async function loadSelectedCert(item) {
   showBanner(el.certStatusBanner, "Đang tải và kiểm tra chứng chỉ...");
   try {
-    const res = await fetch("/api/certificate/load", {
+    const res = await fetch(apiUrl("/api/certificate/load"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -208,7 +212,7 @@ async function lookupByUdid(force = false) {
   showBanner(el.certStatusBanner, "Đang tra cứu chứng chỉ...");
 
   try {
-    const res = await fetch(`/api/certificate/${encodeURIComponent(udid)}`);
+    const res = await fetch(apiUrl(`/api/certificate/${encodeURIComponent(udid)}`));
     const data = await res.json();
     if (!res.ok || !data.success) {
       showBanner(el.certStatusBanner, data.error || "Không tìm thấy chứng chỉ cho UDID này.", "error");
@@ -320,7 +324,7 @@ async function uploadManualCert() {
     }
     form.append("password", el.certPassword.value || "1");
 
-    const res = await fetch("/api/certificate/upload", {
+    const res = await fetch(apiUrl("/api/certificate/upload"), {
       method: "POST",
       body: form,
     });
@@ -352,7 +356,7 @@ async function startSigning() {
   }, 450);
 
   try {
-    const res = await fetch("/api/sign", {
+    const res = await fetch(apiUrl("/api/sign"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({

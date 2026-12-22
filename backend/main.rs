@@ -343,9 +343,51 @@ async fn api_apps(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({ "success": true, "apps": items }))
 }
 
-async fn api_udid_mobileconfig(headers: HeaderMap) -> impl IntoResponse {
+#[derive(Debug, Deserialize)]
+struct UdidReturnQuery {
+    #[serde(rename = "return")]
+    return_to: Option<String>,
+}
+
+fn sanitize_return_origin(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim().trim_end_matches('/');
+    if s.is_empty() || s.len() > 200 {
+        return None;
+    }
+    if !(s.starts_with("https://") || s.starts_with("http://localhost")) {
+        return None;
+    }
+    if s.chars().any(|c| c.is_whitespace() || c == '?' || c == '#' || c == '"' || c == '\'') {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn urlencoding_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+async fn api_udid_mobileconfig(
+    headers: HeaderMap,
+    Query(q): Query<UdidReturnQuery>,
+) -> impl IntoResponse {
     let origin = resolve_origin(&headers);
-    let callback_url = format!("{origin}/api/udid-callback");
+    let callback_url = match sanitize_return_origin(q.return_to.as_deref()) {
+        Some(ret) => format!(
+            "{origin}/api/udid-callback?return={}",
+            urlencoding_simple(&ret)
+        ),
+        None => format!("{origin}/api/udid-callback"),
+    };
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -398,8 +440,13 @@ async fn api_udid_mobileconfig(headers: HeaderMap) -> impl IntoResponse {
     )
 }
 
-async fn api_udid_callback(headers: HeaderMap, body: axum::body::Bytes) -> Response {
-    let origin = resolve_origin(&headers);
+async fn api_udid_callback(
+    headers: HeaderMap,
+    Query(q): Query<UdidReturnQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    let origin = sanitize_return_origin(q.return_to.as_deref())
+        .unwrap_or_else(|| resolve_origin(&headers));
     let text = String::from_utf8_lossy(&body);
     let udid = extract_udid_from_plist(&text).unwrap_or_default();
     if udid.is_empty() {
